@@ -15,7 +15,12 @@ This README is the landing page and the **specification of the interface** (mast
 own README with everything that is specific to the family: the instances of the device, their settings and the status of
 the implementation.
 
-> **Status: design.** No implementation exists yet, the interface below is a proposal. Stories and branches follow.
+> **Status: implementation (branch `Dev/STM32H5`).** The STM32H5 family is implemented (STM32H5E4 / H5E5 / H5F4 / H5F5; the
+> STM32H543 / H553 are only compiled, they are not officially released). The interface of this README is
+> implemented with the deviations listed in the section *STM32H5 implementation* below. On the lines without the PLAY
+> peripheral every function checks `defined(PLAY1)` and returns `PLAY_REQUEST_ERROR`. Unit tests run (host, Unity/CMock/RegMem)
+> on the 12 STM32H5 lines; integration tests are compiled and linked, they were **not** run on hardware (no board of the
+> integration test agent has the PLAY).
 
 ---
 
@@ -70,7 +75,7 @@ master.
 
 | Family | Branch | Array | Status |
 |---|---|---|---|
-| STM32H5 | `Dev/STM32H5` | `PLAY` on the STM32H5E / H5F lines: 16 logic elements (4-input look-up table and a register), input and output interconnects, synchronization and glitch filters with the edge detection and the pulse extension, software inputs, flags with the interrupt, the software lock | planned (first) |
+| STM32H5 | `Dev/STM32H5` | `PLAY` on the STM32H5E / H5F lines: 16 logic elements (4-input look-up table and a register), input and output interconnects, synchronization and glitch filters with the edge detection and the pulse extension, software inputs, flags with the interrupt, the software lock | implemented |
 | STM32U3, STM32U5, STM32H7, STM32G4, STM32L4, STM32F4, STM32F7 | `Dev/STM32U3` ... | no programmable logic array on the device - the module is a stub that returns `PLAY_REQUEST_ERROR` | planned |
 
 A function without a meaning in a family stays in the interface, returns `PLAY_REQUEST_ERROR` and suppresses the unused
@@ -162,6 +167,54 @@ playConfig.Output[ PLAY_OUTPUT_0 ].Destination   = PLAY_DST_ADC_TRIGGER;
   configuration (the comments in the code).
 - **Not part of the first version:** the graphical or the text description (HDL) of the logic and the generation of the tables from it, the dynamic partial reconfiguration during the
   operation, the combination of several arrays.
+
+---
+
+## STM32H5 implementation
+
+Hardware facts of the `PLAY1` peripheral (RM0517, chapter 24) and the way the interface maps to them. The implementation differs from the
+proposal above where the hardware does:
+
+- **Clock.** The kernel clock (the play clock) is a member of `play_Config_t` (`ClkSource`: PCLK3, PLL2P, PLL3R, LSE, LSI, CLKP), it is
+  used by `Play_Init`. The clock enable, the register clock and the reset go through the Rcc module (`RCC_PERIPH_PLAY1_*`).
+- **Run and configuration.** The configuration registers are writable only while `PLAY_CFGCR.UNLOCK = 1` and the registers of the elements
+  are held in reset then. `Play_Set_Inactive` sets the bit, `Play_Set_Active` clears it. `Play_Set_Config` does the safe order (stop,
+  write the filters, the elements, the outputs and the flags with the read-back of every register, start). Because the hardware
+  write protects the configuration while the array runs, `Play_Set_Element` and `Play_Set_InputConditioning` work **only while the
+  array is stopped**; to change a running array use `Play_Set_Config`.
+- **Lock.** The hardware bit can be set again by software, so `Play_Set_Lock` is a lock of the module: after it every function that
+  changes the configuration, stops the array or deinitializes the module returns an error until the reset. The array must run.
+- **Element.** `play_Element_t` has the truth table, four input sources and the clock enable of the register. There is no "output
+  option" of the element: the hardware gives both the direct output and the registered output of every element, the consumer
+  chooses (`PLAY_SRC_DIRECT_n` / `PLAY_SRC_REGISTERED_n`, `PLAY_OUT_SRC_*`). The register is clocked at every cycle where the
+  `ClockEnable` signal is high (`PLAY_CE_ALWAYS`, `PLAY_CE_SOFTWARE_WRITE`, an array input, a software input or the registered
+  output of another element).
+- **Cascade.** The direct output of an element can be used only by the elements that follow it (RM Table 199, left to right in a group of
+  four, a group sees the groups before it); the other references are rejected before the first register is written. `PLAY_SRC_ZERO` is
+  the constant 0 (the module picks a selection code that reads 0 on the element). An unused input of a truth table must not change
+  the output.
+- **Inputs.** Array input n selects its signal with the pre-multiplexer (`PLAY_PREMUX_PIN` = the pin PLAY_INn on every input,
+  `PLAY_PREMUX_INn_<signal>` = an internal signal of the input n from RM0517 Table 195 / RM0481 Table 183, e.g.
+  `PLAY_PREMUX_IN3_NMI`; a signal of another input is rejected), then the filter (`FilterWidth` cycles, 0 = bypass) and the edge detection.
+  Without the filter and the edge detection the input is not synchronized and may drive only combinatorial logic.
+- **Outputs.** The outputs have fixed destinations (pins `PLAY_OUTn` and the internal signals of the RM Table 196: timer ETR / break /
+  trigger inputs, LPTIM, ADC and DAC triggers, DTS, EXTI line 64 and GPDMA trigger 72), so there is no destination field; the
+  source of the output is `play_OutputSource_t`. `Play_Get_Output` reads the raw level of the connected element output from `PLAY_OSR`
+  (it can change asynchronously). The signals of the Tim, Comp and Adc modules are only configured by those modules, there is no
+  link in this module.
+- **Flags.** One flag for every direct and every registered output (32 flags), the edge that sets it and the interrupt enable are in
+  `play_Config_t`. The interrupt handler clears every enabled flag that is set and calls `FlagCallback( flagId )`.
+  `Play_Task` has nothing to do (flags are served by the interrupt). A flag is set about one play clock plus three bus clock periods
+  after the transition.
+- **Software inputs.** Written atomically through `PLAY_SWINSET` / `PLAY_SWINCLR`. A write is passed to the play clock domain and a second
+  write to the same register is ignored until it completes; the function waits (bounded) for the busy flag and returns an error on
+  the timeout (play clock stopped).
+- **Pins.** `play_InputPin_t` and `play_OutputPin_t` are generated from the STM32CubeMX database (alternate function 14).
+- **Truth table helpers.** `PLAY_LUT_AND2`, `PLAY_LUT_OR2`, `PLAY_LUT_XOR2`, `PLAY_LUT_A_AND_NOT_B`, `PLAY_LUT_MUX` and
+  `PLAY_LUT_SET_RESET_LATCH`; bit n of a table is the output for the input combination n (input 0 = bit 0).
+- **Low power.** The play clock may run in Stop mode where its source runs; the registers are not accessible then. In Standby the PLAY
+  must be configured again.
+- **Not verified on hardware.** The integration tests were compiled and linked only, no board has the PLAY.
 
 ---
 
